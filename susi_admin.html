@@ -1249,8 +1249,10 @@ function applyAccount(uid, data) {
   }
 }
 function applyScoresDoc(data) {
-  STORE.mb_scores = mergeScores(STORE.mb_scores, (data && data.list) || []);
+  if (!data) return;
+  STORE.mb_scores = Array.isArray(data.list) ? data.list : [];   // 서버 기록이 기준 (브라우저에 남은 옛 기록은 합치지 않음)
   cacheStoreSoon();
+  pruneScoresIfDue(data);
   if (currentUser && typeof currentView !== 'undefined' && currentView === 'rank' && !isEditingActive()) { try { renderRankAdmin(); } catch (e) {} }
 }
 function applyCheersDoc(data) {
@@ -1315,7 +1317,6 @@ function saveConfig() {
   cacheStoreSoon();
   if (window.fb) window.fb.saveShared('config', { teachers: getTeachers(), graduates: getGraduates(), classes: getClasses(), gradSeq: STORE.gradSeq || 0 });
 }
-function saveScoresDoc() { if (window.fb) window.fb.saveShared('scores', { list: getScores() }); }
 function saveCheerField(uid) {
   cacheStoreSoon();
   if (window.fb) window.fb.mergeShared('cheers', { map: { [uid]: getCheers()[uid] } });
@@ -2675,36 +2676,36 @@ window.addEventListener('message', (e) => {
 
 // 랭킹 (역대 / 주간, 사용자별 최고기록)
 function getScores() { const v = STORE['mb_scores']; return Array.isArray(v) ? v : []; }
-function setScores(a) { STORE['mb_scores'] = a; saveScoresDoc(); }
-// 점수 목록 합치기 — 동시 사용 시 서버본이 로컬 기록을 덮어써 사라지는 것 방지
-// 같은 기록(uid+ts) 충돌 시: 관리자 수정(edited) 최신이 우선, 없으면 삭제표시 유지 + 더 낮은 점수
-function mergeScores(a, b) {
-  const map = new Map();
-  const put = r => {
-    if (!r || r.uid == null || r.ts == null) return;
-    const k = r.uid + '|' + r.ts;
-    const ex = map.get(k);
-    if (!ex) { map.set(k, r); return; }
-    const ee = ex.edited || 0, re = r.edited || 0;
-    if (ee !== re) { map.set(k, ee > re ? ex : r); return; }   // 최근 관리자 조치 우선
-    map.set(k, { ...ex, ...r, score: Math.min(ex.score, r.score), deleted: ex.deleted || r.deleted || undefined });
-  };
-  (Array.isArray(a) ? a : []).forEach(put);
-  (Array.isArray(b) ? b : []).forEach(put);
-  let arr = [...map.values()];
-  const CAP = 5000;
-  if (arr.length > CAP) {
-    const dead = arr.filter(r => r.deleted);
-    const live = arr.filter(r => !r.deleted).sort((x, y) => y.ts - x.ts).slice(0, CAP);
-    arr = [...live, ...dead];
-  }
-  return arr;
+// 서버의 최신 기록을 읽어 고친 뒤 저장 — 그 사이 학생이 올린 새 기록이 덮어써지지 않게 함
+function changeScores(fn) {
+  if (!window.fb) { alert('서버에 연결할 수 없습니다. 잠시 후 다시 시도하세요.'); return Promise.resolve(); }
+  return window.fb.updateScores(d => ({ list: fn(d.list) }))
+    .then(d => { if (d) { STORE.mb_scores = d.list; cacheStoreSoon(); } })
+    .catch(e => { console.warn('랭킹 저장 실패', e); alert('랭킹을 저장하지 못했습니다. 잠시 후 다시 시도하세요.'); });
+}
+// ── 랭킹 기록 정리 (일주일에 한 번, 관리자·교사가 접속했을 때 자동 실행) ──
+// 남기는 것: 사용자별 역대 최고 기록 1건 + 최근 7일 기록(주간 랭킹용). 나머지는 삭제.
+const SCORE_WEEK_MS = 7 * 24 * 3600 * 1000;
+function pruneScores(list, now) {
+  const best = new Set(bestPerUser(list));
+  return list.filter(x => best.has(x) || x.ts >= now - SCORE_WEEK_MS);
+}
+let _pruning = false;
+function pruneScoresIfDue(data) {
+  if (_pruning || !window.fb || !currentUser || currentUser.role === 'student') return;
+  if (Date.now() - (data.prunedAt || 0) < SCORE_WEEK_MS) return;
+  _pruning = true;
+  window.fb.updateScores(d => {
+    const now = Date.now();
+    if (now - (d.prunedAt || 0) < SCORE_WEEK_MS) return null;   // 다른 선생님 화면에서 이미 정리함
+    return { list: pruneScores(d.list, now), prunedAt: now };
+  }).catch(e => console.warn('랭킹 정리 실패(다음 접속 때 다시 시도)', e)).finally(() => { _pruning = false; });
 }
 function recordScore(uid, name, score) {
   if (USERS[uid] && USERS[uid].role === 'admin') return;   // 관리자는 랭킹 제외
   const rec = { uid, name, score: Math.round(score * 10) / 10, ts: Date.now() };
   const s = getScores(); s.push(rec); STORE['mb_scores'] = s; cacheStoreSoon();
-  if (window.fb) window.fb.appendScore(rec); else saveScoresDoc();   // 동시 기록 안전(arrayUnion)
+  if (window.fb) window.fb.appendScore(rec);   // 동시 기록 안전(arrayUnion)
 }
 function bestPerUser(list) {
   const m = {};
@@ -2761,8 +2762,7 @@ function deleteRankUser(uid) {
   if (!confirm(`${nm} 님의 게임 기록을 모두 삭제할까요?\n랭킹에서 제외되며 되돌릴 수 없습니다.`)) return;
   const now = Date.now();
   // 실제 제거 대신 삭제표시(tombstone) — 동기화 시 다른 기기에서 되살아나는 것 방지
-  setScores(getScores().map(x => x.uid === uid ? { ...x, deleted: true, edited: now } : x));
-  renderRankAdmin();
+  changeScores(list => list.map(x => x.uid === uid ? { ...x, deleted: true, edited: now } : x)).then(renderRankAdmin);
 }
 // 최고 기록 수정 — 입력한 값이 해당 학생의 최고 기록이 되도록 설정
 function editRankScore(uid, ts) {
@@ -2777,11 +2777,8 @@ function editRankScore(uid, ts) {
   if (isNaN(v) || v < 0) { alert('0 이상의 숫자를 입력하세요.'); return; }
   const nv = Math.round(v * 10) / 10;
   const now = Date.now();
-  rec.score = nv; rec.edited = now;
   // 입력값이 최고가 되도록, 같은 학생의 더 높은 기록은 이 값으로 낮춤 (모두 수정시각 기록)
-  list.forEach(r => { if (r.uid === uid && r.score > nv) { r.score = nv; r.edited = now; } });
-  setScores(list);
-  renderRankAdmin();
+  changeScores(cur => cur.map(r => (r.uid === uid && (r.ts === ts || r.score > nv)) ? { ...r, score: nv, edited: now } : r)).then(renderRankAdmin);
 }
 
 // ── 응원하기 (cheers) ──
@@ -2901,7 +2898,7 @@ function openRankModal() {
   };
   // 학생은 점수를 구독하지 않으므로 열 때 1회 조회
   if (window.fb && currentUser && currentUser.role === 'student') {
-    window.fb.getShared('scores').then(d => { STORE.mb_scores = mergeScores(STORE.mb_scores, (d && d.list) || []); render(); });
+    window.fb.getShared('scores').then(d => { if (d && Array.isArray(d.list)) STORE.mb_scores = d.list; render(); });
   } else render();
 }
 function closeRankModal() { document.getElementById('rank-modal-bg').classList.remove('open'); }
@@ -2943,7 +2940,7 @@ document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
 <!-- ── Firebase (공유 데이터베이스 · 문서 분리 구조) ── -->
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-app.js";
-  import { getFirestore, doc, collection, onSnapshot, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query, where, arrayUnion } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
+  import { getFirestore, doc, collection, onSnapshot, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query, where, arrayUnion, runTransaction } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
   import { getAuth, onAuthStateChanged, signInAnonymously, signInWithCustomToken, signOut } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-auth.js";
   import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-functions.js";
   const firebaseConfig = {
@@ -2976,6 +2973,14 @@ document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     saveShared:  (id, data)  => setDoc(shDoc(id), clean(data)).catch(e => console.warn('shared 저장 실패', e)),
     mergeShared: (id, data)  => setDoc(shDoc(id), clean(data), { merge: true }).catch(e => console.warn('shared 병합 실패', e)),
     appendScore: rec => setDoc(shDoc('scores'), { list: arrayUnion(clean(rec)) }, { merge: true }).catch(e => console.warn('점수 저장 실패', e)),
+    // 점수 문서를 읽고-고치고-저장 (동시 기록 안전). fn이 null을 돌려주면 저장하지 않음
+    updateScores: fn => runTransaction(db, async tx => {
+      const s = await tx.get(shDoc('scores'));
+      const d = s.exists() ? s.data() : {};
+      const next = fn({ ...d, list: Array.isArray(d.list) ? d.list : [] });
+      if (next) tx.set(shDoc('scores'), clean(next), { merge: true });
+      return next;
+    }),
     // 구독
     subAccount:       (uid, cb) => onSnapshot(accDoc(uid), s => cb(uid, s.exists() ? s.data() : null), e => console.warn('구독 오류', e)),
     subAllAccounts:   cb        => onSnapshot(accCol, s => changeCb(s, cb), e => console.warn('구독 오류', e)),
