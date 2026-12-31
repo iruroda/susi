@@ -1229,7 +1229,7 @@ function applyAccount(uid, data) {
     ['apps_','pwset_','coin_','owned_','skin_','sound_','layout_'].forEach(p => delete STORE[p + uid]);
   } else {
     STORE['apps_' + uid]   = Array.isArray(data.apps) ? data.apps : [];
-    STORE['pwset_' + uid]  = !!data.pwHash;
+    STORE['pwset_' + uid]  = !!data.pwHash || data.pw != null;   // 옛 방식(pw)으로 남은 비밀번호도 '변경됨'으로 표시
     STORE['coin_' + uid]   = (typeof data.coin === 'number') ? data.coin : 0;
     STORE['owned_' + uid]  = Array.isArray(data.owned) ? data.owned : [];
     STORE['skin_' + uid]   = data.skin || 'light';
